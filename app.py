@@ -76,8 +76,11 @@ from policy import (
     empty_list_response,
     filter_and_inject_tools_list,
     is_allowed,
+    is_board_only,
     is_native,
     is_upstream_http_error,
+    is_valid_cc_message,
+    is_valid_conversation_id,
     is_valid_document_key,
     is_valid_iso_timestamp,
     is_valid_issue_ref,
@@ -88,6 +91,7 @@ from policy import (
     scrub_tool_call_result,
     upstream_http_error_message,
 )
+import db as ccdb
 
 
 class InvalidParams(Exception):
@@ -342,11 +346,56 @@ async def _native_get_activity_log(
     return (r.text, False)
 
 
+async def _native_cc_send(
+    client: httpx.AsyncClient, args: dict, *, api_key: str
+) -> tuple[str, bool]:
+    """FLA-460 — enqueue a board→CC message for the desktop bridge."""
+    message = args.get("message")
+    if not is_valid_cc_message(message):
+        raise InvalidParams
+    conversation_id = args.get("conversation_id", "default")
+    if not is_valid_conversation_id(conversation_id):
+        raise InvalidParams
+    try:
+        message_id = await ccdb.insert_message(
+            role="board",
+            content=message,
+            conversation_id=conversation_id,
+        )
+    except ccdb.CCBridgeUnavailable as exc:
+        _audit({"event": "cc_send_unavailable", "detail": str(exc)})
+        return ("cc_bridge unavailable", True)
+    return (json.dumps({"message_id": message_id}), False)
+
+
+async def _native_cc_poll(
+    client: httpx.AsyncClient, args: dict, *, api_key: str
+) -> tuple[str, bool]:
+    """FLA-460 — read messages from the board↔CC queue."""
+    since = args.get("since")
+    if since is not None and not is_valid_iso_timestamp(since):
+        raise InvalidParams
+    conversation_id = args.get("conversation_id", "default")
+    if not is_valid_conversation_id(conversation_id):
+        raise InvalidParams
+    try:
+        rows = await ccdb.poll_messages(
+            conversation_id=conversation_id,
+            since=since,
+        )
+    except ccdb.CCBridgeUnavailable as exc:
+        _audit({"event": "cc_poll_unavailable", "detail": str(exc)})
+        return ("cc_bridge unavailable", True)
+    return (json.dumps(rows), False)
+
+
 _NATIVE_DISPATCH = {
     "get_heartbeat_context": _native_get_heartbeat_context,
     "list_comments": _native_list_comments,
     "get_document": _native_get_document,
     "get_activity_log": _native_get_activity_log,
+    "cc_send": _native_cc_send,
+    "cc_poll": _native_cc_poll,
 }
 assert set(_NATIVE_DISPATCH.keys()) == set(NATIVE_TOOLS), "native dispatch out of sync with policy.NATIVE_TOOLS"
 
@@ -685,6 +734,13 @@ async def mcp(request: Request) -> Response:
 
     # 2. Native tool dispatch — never touches upstream.
     if method == "tools/call" and is_native(tool_name):
+        # FLA-460: board-only natives (cc_send/cc_poll) are denied on
+        # the headless listener (OAUTH_ENABLED=0) before dispatch. Same
+        # -32601 envelope as a generic deny — agents must not learn the
+        # tool exists.
+        if is_board_only(tool_name) and not OAUTH_ENABLED:
+            _audit({"event": "tool_denied", "method": method, "tool": tool_name, "reason": "board_only"})
+            return JSONResponse(make_jsonrpc_error(req_id, -32601, "Method not found"))
         handler = _NATIVE_DISPATCH[tool_name]
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         try:
@@ -703,7 +759,7 @@ async def mcp(request: Request) -> Response:
         return JSONResponse(make_tool_result(req_id, text, is_error=is_err))
 
     # 3. Allowlist enforcement BEFORE any upstream call.
-    if method == "tools/call" and not is_allowed(tool_name):
+    if method == "tools/call" and not is_allowed(tool_name, is_board=OAUTH_ENABLED):
         _audit({"event": "tool_denied", "method": method, "tool": tool_name})
         return JSONResponse(make_jsonrpc_error(req_id, -32601, "Method not found"))
 
@@ -734,16 +790,6 @@ async def mcp(request: Request) -> Response:
     latency_ms = int((time.monotonic() - started) * 1000)
     content_type = upstream.headers.get("content-type", "")
 
-    # 5a. JSON-RPC notifications respond 202 with empty body. Pass through
-    # before error/body-parse paths to avoid spurious 502 (FLA-339 v3 fix).
-    if upstream.status_code == 202:
-        out_headers = {}
-        sid = upstream.headers.get("mcp-session-id")
-        if sid:
-            out_headers["mcp-session-id"] = sid
-        _audit({"event": "ok_notification_202", "method": method, "latency_ms": latency_ms})
-        return Response(status_code=202, headers=out_headers)
-
     # 5. HTTP-layer upstream error — strip body, return generic.
     if is_upstream_http_error(upstream.status_code):
         _audit({
@@ -758,6 +804,13 @@ async def mcp(request: Request) -> Response:
         )
 
     if "application/json" in content_type:
+        if not upstream.text:
+            _audit({
+                "event": "ok_empty_body",
+                "method": method, "tool": tool_name,
+                "status": upstream.status_code, "latency_ms": latency_ms,
+            })
+            return Response(status_code=upstream.status_code)
         try:
             payload = json.loads(upstream.text)
         except json.JSONDecodeError:
@@ -767,7 +820,7 @@ async def mcp(request: Request) -> Response:
             )
 
         if method == "tools/list":
-            payload = filter_and_inject_tools_list(payload)
+            payload = filter_and_inject_tools_list(payload, is_board=OAUTH_ENABLED)
         elif method == "tools/call":
             payload = scrub_tool_call_result(payload)
 
@@ -781,6 +834,44 @@ async def mcp(request: Request) -> Response:
             "status": upstream.status_code, "latency_ms": latency_ms,
         })
         return JSONResponse(payload, status_code=upstream.status_code, headers=out_headers)
+
+    # FLA-301: SSE-aware tools/list filter. Without this, native
+    # descriptors never reach claude.ai because Wizarck answers
+    # tools/list as text/event-stream and the JSON branch above is
+    # bypassed.
+    if (
+        method == "tools/list"
+        and "text/event-stream" in content_type
+        and not is_upstream_http_error(upstream.status_code)
+    ):
+        sse_payload = None
+        for line in upstream.text.splitlines():
+            if line.startswith("data:"):
+                try:
+                    sse_payload = json.loads(line[5:].strip())
+                except json.JSONDecodeError:
+                    continue
+                else:
+                    break
+        if isinstance(sse_payload, dict):
+            sse_payload = filter_and_inject_tools_list(
+                sse_payload, is_board=OAUTH_ENABLED
+            )
+            out_headers = {}
+            sid = upstream.headers.get("mcp-session-id")
+            if sid:
+                out_headers["mcp-session-id"] = sid
+            _audit({
+                "event": "ok_sse_tools_list_filtered",
+                "method": method,
+                "status": upstream.status_code,
+                "latency_ms": latency_ms,
+            })
+            return JSONResponse(
+                sse_payload,
+                status_code=upstream.status_code,
+                headers=out_headers,
+            )
 
     # Non-JSON pass-through. Upstream paperclip-mcp may answer with
     # text/event-stream (streamable-http MCP) for any method, including
